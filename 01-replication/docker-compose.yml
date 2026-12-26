@@ -1,0 +1,101 @@
+# Summary:
+# I use this Docker Compose file to spin up a local 2-node PostgreSQL cluster:
+# one writable Primary (`pg-primary` on port 5434) and one read-only Replica
+# (`pg-replica` on port 5435) connected via native WAL streaming replication.
+#
+# Important Points:
+# 1. Healthcheck ordering: I use `condition: service_healthy` so my replica waits
+#    until Postgres on the primary is actually accepting connections—not just
+#    until the container process starts. Without this, `pg_basebackup` fails on boot.
+# 2. First-boot guard (`PG_VERSION`): I only run `pg_basebackup` when the replica's
+#    data volume is empty. On container restarts, I skip the backup and boot directly
+#    from the existing volume so it resumes streaming instead of re-cloning everything.
+# 3. Auto standby wiring (`-R`): Passing `-R` to `pg_basebackup` automatically writes
+#    `standby.signal` and `primary_conninfo` into the replica's data directory. That
+#    signal file is what forces Postgres to start in read-only standby mode instead
+#    of booting as a second independent primary.
+# 4. Hot standby: Setting `hot_standby=on` lets my replica serve read queries while
+#    it continuously replays WAL from the primary. Without it, the replica would
+#    sync data in the background but reject all client connections.
+# 5. Clean resets: Because I use named Docker volumes, stopping containers keeps
+#    the data. Whenever I want a fresh start (or re-run `init-primary.sh`), I run
+#    `docker compose down -v` to wipe both volumes.
+
+services:
+  pg-primary:
+    image: postgres:16
+    container_name: pg-primary
+    environment:
+      # I set the superuser credentials and default database created on first boot.
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: apppass
+      POSTGRES_DB: labdb
+    ports:
+      # I expose the primary on host port 5432 for my Go app's write pool.
+      - "5434:5432"
+    volumes:
+      # I persist primary data in a named volume across container restarts.
+      - primary_data:/var/lib/postgresql/data
+      # I mount my init script as read-only (:ro); Postgres runs it only on an empty volume.
+      - ./init-primary.sh:/docker-entrypoint-initdb.d/init-primary.sh:ro
+    command:
+      - postgres
+      # I tell Postgres to write enough detail into WAL logs to support streaming replicas.
+      - -c
+      - wal_level=replica
+      # I cap the number of concurrent WAL sender processes (replicas + basebackups).
+      - -c
+      - max_wal_senders=10
+      # I cap the number of replication slots allowed on this primary.
+      - -c
+      - max_replication_slots=10
+      # I enable hot_standby so this node can serve reads if it ever acts as a replica.
+      - -c
+      - hot_standby=on
+    healthcheck:
+      # I check that Postgres is ready to accept connections before booting the replica.
+      test: ["CMD-SHELL", "pg_isready -U app -d labdb"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  pg-replica:
+    image: postgres:16
+    container_name: pg-replica
+    depends_on:
+      pg-primary:
+        # I wait for the primary's healthcheck to pass before starting the replica.
+        condition: service_healthy
+    ports:
+      # I expose the replica on host port 5433 (mapping to internal 5432) for my Go app's read pool.
+      - "5435:5432"
+    volumes:
+      # I give the replica its own isolated data volume.
+      - replica_data:/var/lib/postgresql/data
+    # I override the default entrypoint so I can clone the primary on first boot.
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        # I check if PG_VERSION exists; if not, this is a fresh volume and I need a base snapshot.
+        if [ ! -s /var/lib/postgresql/data/PG_VERSION ]; then
+          rm -rf /var/lib/postgresql/data/*
+          chown -R postgres:postgres /var/lib/postgresql/data
+          # I lock permissions to 700 because Postgres refuses to start on a loosely permissioned data dir.
+          chmod 700 /var/lib/postgresql/data
+          # I drop from root to the `postgres` user and clone the primary's data directory:
+          # -h pg-primary     : reach primary via Docker's internal DNS name
+          # -D <dir>          : write snapshot into the replica's data directory
+          # -U replicator     : connect with my least-privilege replication role
+          # -Fp               : plain format (files copied directly, ready to boot)
+          # -Xs               : stream WAL generated during the backup so the snapshot is consistent
+          # -P                : show copy progress in logs
+          # -R                : auto-generate standby.signal and primary_conninfo
+          # -S replica_1_slot : bind to the physical replication slot created in init-primary.sh
+          gosu postgres bash -c "PGPASSWORD=replpass pg_basebackup -h pg-primary -D /var/lib/postgresql/data -U replicator -Fp -Xs -P -R -S replica_1_slot"
+        fi
+        # I replace this shell process with Postgres running as `postgres` in hot standby (read-only) mode.
+        exec gosu postgres postgres -c hot_standby=on
+
+volumes:
+  primary_data:
+  replica_data:
