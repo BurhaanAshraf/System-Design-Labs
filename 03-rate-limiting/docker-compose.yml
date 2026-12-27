@@ -1,0 +1,24 @@
+# Summary:
+# I use this Docker Compose file to run a standalone Redis 7 instance for
+# distributed rate-limit state. Keeping rate-limit counters in Redis (rather than
+# in-memory Go maps) allows multiple stateless API instances to share one
+# consistent limit per client.
+#
+# Important Points:
+# 1. Non-default host port: Mapped to 6381 on the host to avoid colliding with
+#    local Redis (6379) or Lab 2's Redis (6380).
+# 2. Memory bounds: Capped at 64MB with `allkeys-lru` so stale client buckets
+#    cannot grow unbounded in production.
+
+services:
+  redis-ratelimit:
+    image: redis:7-alpine
+    container_name: redis-ratelimit
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "6381:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
