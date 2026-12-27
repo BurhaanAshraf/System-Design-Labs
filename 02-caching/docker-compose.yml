@@ -1,0 +1,48 @@
+# Summary:
+# I use this Docker Compose file to spin up my two-tier storage setup locally:
+# PostgreSQL 16 (System of Record) and Redis 7 (in-memory read cache).
+#
+# Important Points:
+# 1. Non-default host ports: I map Postgres to 5434 and Redis to 6380 on my host
+#    so they do not collide with any local Postgres (5432) or Redis (6379)
+#    services already running on my machine.
+# 2. Memory bounds & eviction policy: I cap Redis at 64MB with `allkeys-lru`
+#    (Least Recently Used eviction). In production, a cache must always have a
+#    memory cap so it evicts cold keys instead of crashing the server with OOM.
+# 3. Volatile cache vs. persistent DB: Postgres mounts a named volume (`pg_cache_data`)
+#    to persist rows, while Redis runs purely in memory without persistence—if
+#    Redis restarts, my Go app simply repopulates it on demand from Postgres.
+
+services:
+  pg-db:
+    image: postgres:16-alpine
+    container_name: pg-cache-db
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: labdb
+    ports:
+      - "5434:5432"
+    volumes:
+      - pg_cache_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d labdb"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+  redis-cache:
+    image: redis:7-alpine
+    container_name: redis-cache
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pg_cache_data:
