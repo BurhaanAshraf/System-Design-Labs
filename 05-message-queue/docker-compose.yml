@@ -1,0 +1,38 @@
+# Summary:
+# I use this Docker Compose file to run Redis 7 as a durable message broker
+# using Redis Streams (main queue + DLQ) and a Sorted Set (delayed retry queue).
+#
+# Important Points:
+# 1. Broker vs. Cache Policy (`noeviction` + AOF):
+#    - Unlike Labs 2 and 3 (which used `allkeys-lru`), a message queue must
+#      never silently evict unread jobs or DLQ records under memory pressure.
+#    - `--appendonly yes` persists stream entries across container restarts.
+# 2. Non-default host port: Mapped to 6382 on the host so it does not collide
+#    with local Redis (6379), Lab 2 (6380), or Lab 3 (6381).
+
+services:
+  redis-queue:
+    image: redis:7-alpine
+    container_name: redis-queue
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "128mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    ports:
+      - "6382:6379"
+    volumes:
+      - redis_queue_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  redis_queue_data:
